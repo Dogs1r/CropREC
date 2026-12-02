@@ -240,3 +240,23 @@ def test_custom_selector_and_local_and_global_mode(tmp_path):
     # Verify Stage 2 passed [local_crop, global_image] -> local_flags == [True, False]
     assert model.calls[-1][2] == [True, False]
     assert sum(model.calls[-1][1]) + 64 == 192
+
+
+def test_selectors_are_mutually_independent():
+    from src.selectors.base import BaseRegionSelector
+    from src.selectors.explicit_rules import (
+        CandidateUnionSelector,
+        FixedScaleSelector,
+        MultiCropSplitSelector,
+        RelationAwareHeuristicSelector,
+    )
+    from src.selectors.oracle import GTGuidedOracleSelector
+
+    for cls in (
+        CandidateUnionSelector,
+        RelationAwareHeuristicSelector,
+        MultiCropSplitSelector,
+        GTGuidedOracleSelector,
+    ):
+        assert issubclass(cls, BaseRegionSelector)
+        assert not issubclass(cls, FixedScaleSelector)

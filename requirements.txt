@@ -1,0 +1,12 @@
+# Validated on Python 3.12, RTX 5080. CUDA 13.0 torch build.
+torch==2.13.0+cu130
+torchvision==0.28.0
+transformers==5.8.0
+accelerate==1.11.0
+datasets==4.0.0
+huggingface_hub==1.23.0
+Pillow==11.3.0
+matplotlib==3.11.0
+pyarrow==25.0.0
+PyYAML==6.0.3
+pytest==9.2.0

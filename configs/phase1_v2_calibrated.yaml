@@ -1,0 +1,91 @@
+# CropVLM Phase 1 v2 Calibrated Configuration (for 640x480 RoboRefIt native scale = 300 tokens)
+# Keeps original outputs/ untouched by writing to outputs_v2/
+
+project:
+  name: "cropvlm-phase1-v2"
+  seed: 42
+  output_dir: "outputs_v2"
+
+model:
+  model_id: "Qwen/Qwen3.5-4B"
+  revision: "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+  local_dir: "data/model"
+  dtype: "bfloat16"
+  device_map: "cuda:0"
+  trust_remote_code: true
+  enable_thinking: false
+  max_new_tokens: 384
+  do_sample: false
+  temperature: 0.0
+
+dataset:
+  name: "roborefit"
+  source: "IffYuan/Roborefit"
+  local_dir: "data/roborefit"
+  revision: "46f0a34fed359e2879463b28f85f2a94c091424a"
+  eval_split: "test"
+  # Strictly disjoint stratified splits from the 2,000 public examples:
+  # eval=500, sanity=50, val=250, train=1200 (ready for Phase 2 learned selector!)
+  eval_num_samples: 500
+  sanity_num_samples: 50
+  val_num_samples: 250
+  train_num_samples: "rest"
+  slicing:
+    # Calibrated near actual RoboRefIt median area_ratio (~0.0125) for balanced slices
+    small_area_ratio_threshold: 0.012
+    relation_keywords:
+      - "left"
+      - "right"
+      - "top"
+      - "bottom"
+      - "front"
+      - "behind"
+      - "back"
+      - "next to"
+      - "beside"
+      - "near"
+      - "between"
+      - "above"
+      - "below"
+      - "middle"
+      - "center"
+      - "closest"
+      - "farthest"
+      - "nearest"
+      - "second"
+      - "third"
+      - "under"
+      - "over"
+      - "in front of"
+
+budget:
+  accounting_mode: "cumulative_two_stage"
+  # Tight budgets below native 640x480 resolution (300 tokens at 32x32/token)
+  total_budgets: [128, 192, 256]
+  main_total_budget: 192
+  stage1_global_budget: 64
+  stage2_mode: "local_only"
+  sanity_modes: ["local_only", "local_and_global"]
+  # Native 640x480 upper bound (no artificial super-resolution on full images)
+  high_res_upper_bound_budget: 300
+  min_crop_side_px: 64
+  allow_upscale_global: false
+  allow_upscale_crop: true
+
+selectors:
+  fixed_scales: [1.2, 1.8, 2.5, 3.5]
+  candidate_union:
+    top_k: 3
+    margin: 1.2
+    fallback_scale: 1.8
+  relation_aware_heuristic:
+    tight_scale: 1.3
+    context_scale: 2.5
+    union_margin: 1.15
+    max_union_area_ratio: 0.75
+  multi_crop_split:
+    tight_scale: 1.3
+    context_scale: 2.8
+    tight_budget_ratio: 0.6
+  oracle_gt_crop:
+    scale: 1.5

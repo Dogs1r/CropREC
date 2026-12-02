@@ -1,4 +1,4 @@
-# CropVLM: Balancing Detail and Context for Referring Expression Comprehension
+# CropREC: Balancing Detail and Context for Referring Expression Comprehension
 
 > **Where to Look Closer: Balancing Detail and Context for Referring Expression Comprehension**  
 > 在冻结 VLM（`Qwen/Qwen3.5-4B`）与严格控制总视觉 Token 预算的条件下，系统探索如何利用低分辨率全图粗定位选择高分辨率局部观察区域，平衡**目标自身细节分辨率（Detail）**与**消除空间歧义所需上下文（Context）**，并统一对比显式裁剪规则、V\* 引导视觉搜索与 CropVLM 轻量学习选择器。

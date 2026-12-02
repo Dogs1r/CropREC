@@ -1,6 +1,6 @@
-# CropVLM 第二阶段开发与实验工作指南（嫁接 V\* 与 CropVLM）
+# CropREC 第二阶段开发与实验工作指南（嫁接 V\* 与 CropVLM）
 
-> **目标读者**：接手 `/home/dogsir/Cropvlm` 工作区、负责第二阶段方法嫁接与核心对比实验的执行 AI。  
+> **目标读者**：接手 `CropREC` 项目工作区、负责第二阶段方法嫁接与核心对比实验的执行 AI。  
 > **前置条件**：第一阶段基座及 v2 校准修复已完成（见 `configs/phase1_v2_calibrated.yaml`、`src/` 全部模块及 33/33 通过的 `tests/`）。  
 > **阶段核心目标**：在**完全统一的冻结底座（`Qwen/Qwen3.5-4B`）、统一视觉 Token 预算审计口径、统一互斥数据划分（`train=1200 / val=250 / eval=500`）**下，将两类代表性前沿范式——**V\*（引导视觉搜索 + 视觉工作记忆）** 与 **CropVLM（冻结 VLM + 轻量学习裁剪器 + SFT/GRPO 强化学习）**——通过 `BaseRegionSelector` 接口无缝嫁接到当前基座，完成“显式规则 vs V\* 视觉搜索 vs CropVLM 轻量学习选择器”的严谨对照实验。
 

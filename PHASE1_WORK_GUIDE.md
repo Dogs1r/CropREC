@@ -1,6 +1,6 @@
-# CropVLM 第一阶段开发与实验工作指南（AI 执行规格书）
+# CropREC 第一阶段开发与实验工作指南（AI 执行规格书）
 
-> **目标读者**：接手 `/home/dogsir/Cropvlm` 工作区的开发与实验执行 AI。  
+> **目标读者**：接手 `CropREC` 项目工作区的开发与实验执行 AI。  
 > **任务范围**：完成课题 **《Where to Look Closer: Balancing Detail and Context for Referring Expression Comprehension》** 的 **第一阶段全部工程落地与实验验证**，包括：
 > 1. 搭建可复用、模块化的两阶段冻结 VLM 底座框架；
 > 2. 跑通 RoboRefIt 数据加载、分桶标注、精确视觉 Token 预算审计与统一评测体系；
@@ -37,10 +37,10 @@
 
 ## 2. 推荐项目目录结构
 
-请在 `/home/dogsir/Cropvlm` 下按以下结构组织代码（配置文件模板已预先创建在 `configs/phase1_default.yaml`，请直接参考并按需扩展）：
+请在 `CropREC` 仓库根目录下按以下结构组织代码（配置文件模板已预先创建在 `configs/phase1_default.yaml`，请直接参考并按需扩展）：
 
 ```text
-/home/dogsir/Cropvlm/
+CropREC/
 ├── MODEL_AND_VRAM_ANALYSIS.md      # [已交付] 模型调研与显存评估
 ├── PHASE1_WORK_GUIDE.md            # [本文件] 第一阶段执行指南
 ├── configs/

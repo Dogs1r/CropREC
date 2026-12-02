@@ -1,8 +1,8 @@
-# CropVLM Phase 1 v2 Calibrated Configuration (for 640x480 RoboRefIt native scale = 300 tokens)
+# CropREC Phase 1 v2 Calibrated Configuration (for 640x480 RoboRefIt native scale = 300 tokens)
 # Keeps original outputs/ untouched by writing to outputs_v2/
 
 project:
-  name: "cropvlm-phase1-v2"
+  name: "croprec-phase1-v2"
   seed: 42
   output_dir: "outputs_v2"
 

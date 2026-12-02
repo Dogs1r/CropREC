@@ -260,7 +260,7 @@ def write_report(cfg, out, samples, experiments, fixed, case_counts):
 
     counts = Counter(r["meta"]["slice"] for r in samples)
     report = [
-        "# CropVLM 第一阶段实验报告",
+        "# CropREC 第一阶段实验报告",
         "",
         f"公开数据源 {cfg['dataset']['source']}，划分 test，共 2,000 条表达。固定版本 {cfg['dataset']['revision']}。",
         f"冻结模型 {cfg['model']['model_id']}，版本 {cfg['model']['revision']}，BF16，关闭 thinking，种子 42。",

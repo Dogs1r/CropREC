@@ -1,8 +1,8 @@
-# CropVLM Phase 1 Default Experiment Configuration
-# Reference guide: /home/dogsir/Cropvlm/PHASE1_WORK_GUIDE.md
+# CropREC Phase 1 Default Experiment Configuration
+# Reference guide: PHASE1_WORK_GUIDE.md
 
 project:
-  name: "cropvlm-phase1"
+  name: "croprec-phase1"
   seed: 42
   output_dir: "outputs"
 

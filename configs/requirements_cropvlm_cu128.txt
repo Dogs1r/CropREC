@@ -1,0 +1,13 @@
+torch==2.9.1
+torchvision==0.24.1
+transformers==5.8.0
+accelerate==1.11.0
+huggingface_hub==1.23.0
+Pillow==11.3.0
+pyarrow==25.0.0
+PyYAML==6.0.3
+pytest==9.2.0
+sentencepiece
+protobuf
+ftfy
+matplotlib==3.11.0

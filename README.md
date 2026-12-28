@@ -115,9 +115,17 @@ pip install -r requirements.txt
 
 ---
 
-## 下一步规划（Phase 2）
+## CropVLM 实验（Phase 2）
+
+冻结 Qwen3.5-4B，在 192 个视觉 token 的上限下，500 条评测表达的 Acc@0.5 分别为全图 75.8%、固定 1.8 倍裁剪 67.0%、离散 GRPO 70.0%、连续 GRPO 71.2%。固定倍率和策略均在验证集选定。排除训练或验证中出现过的图片后，连续策略相对固定裁剪的优势消失。详细结果及基于 250 条验证表达的误差诊断见下列文档。
+
+- [训练、接入和复现](docs/CROPVLM_B.md)
+- [主评测、消融与统计区间](docs/CROPVLM_RESULTS.md)
+- [粗定位、视觉预算与全图上下文诊断](docs/CROPVLM_DIAGNOSIS.md)
+
+## 后续工作（Phase 2）
 
 详见 **[PHASE2_WORK_GUIDE.md](PHASE2_WORK_GUIDE.md)**：
 1. 在 `outputs_v2/` 下补齐紧预算（`128 / 192 / 256`）全量基线与 `bg=64 vs 96` 粗定位预算消融；
 2. 嫁接 **`VStarLiteSelector`**（轻量 SigLIP/CLIP 引导两层视觉搜索 + VWM）；
-3. 嫁接 **`CropVLMSelector`**（在互斥 `train=1200 / val=250` 上构建冻结 VLM 离线 IoU 奖励，对比离散 SFT / GRPO 与连续非对称框 GRPO），最终在盲测 `eval=500` 上完成四大阵营统一评测。
+3. 在相同推理环境与预算下，将已训练的离散和连续 CropVLM 选择器纳入统一横评。

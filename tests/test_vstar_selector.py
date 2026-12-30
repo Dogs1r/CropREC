@@ -84,6 +84,10 @@ def _coverage(crop_box: list[int], gt_box: list[int]) -> float:
     "expr,target,landmarks,rel,binary,ordinal",
     [
         ("the red screwdriver to the left of the white bottle", "red screwdriver", ("white bottle",), "left", True, False),
+        ("would you please give me the red square bag containing biscuit", "red square bag containing biscuit", (), None, False, False),
+        ("I would like to pick up the rubik's cube", "rubik's cube", (), None, False, False),
+        ("I hope to grasp the soap", "soap", (), None, False, False),
+        ("will you please bring me the umbrella", "umbrella", (), None, False, False),
         ("the bottle that is to the left of the mug", "bottle", ("mug",), "left", True, False),
         ("get the small blue pen next to the green box", "small blue pen", ("green box",), "near", True, False),
         ("the cup between the red bottle and the blue box", "cup", ("red bottle", "blue box"), "between", True, False),
@@ -360,7 +364,7 @@ def test_vstar_no_decomp_does_not_leak_has_relation():
 
 @pytest.mark.parametrize(
     "variant",
-    ["vstar_gist_single", "vstar_pure_search", "vstar_no_decomp", "vstar_gist_vwm", "vstar_direct"],
+    ["vstar_vwm_fusion", "vstar_vwm_fusion_tight", "vstar_gist_single", "vstar_pure_search", "vstar_no_decomp", "vstar_gist_vwm", "vstar_direct"],
 )
 def test_all_variants_budget_bounds_and_zero_gt_leakage(variant):
     im = Image.new("RGB", (640, 480), color=(120, 120, 120))

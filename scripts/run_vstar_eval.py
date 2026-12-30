@@ -195,6 +195,7 @@ def _vwm_telemetry(vwm: Any, fallback_ms: float) -> dict[str, Any]:
             "siglip_views": 0,
             "kept_stage1": False,
             "jumped_from_stage1": False,
+            "fusion_used": False,
             "used_context_fallback": False,
             "early_stop_reason": "none",
             "cues": None,
@@ -221,6 +222,7 @@ def _vwm_telemetry(vwm: Any, fallback_ms: float) -> dict[str, Any]:
         "siglip_views": vwm.siglip_views,
         "kept_stage1": vwm.kept_stage1,
         "jumped_from_stage1": vwm.jumped_from_stage1,
+        "fusion_used": vwm.fusion_used,
         "used_context_fallback": vwm.used_context_fallback,
         "early_stop_reason": vwm.early_stop_reason,
         "cues": asdict(vwm.cues),
@@ -768,7 +770,10 @@ def main() -> None:
         v_over = (vstar_yaml.get("variants") or {}).get(method_name, {})
         if v_over.get("zero_stage1"):
             return False
-        # In coverage-only mode, zero-prior V* variants (like vstar_pure_search) do not need Stage 1!
+        # Fusion mode always needs Stage 1 (even though stage1_prior_weight == 0.0 during tree search!)
+        if v_over.get("vwm_mode") == "fusion":
+            return True
+        # In coverage-only mode, zero-prior non-fusion V* variants do not need Stage 1!
         prior_w = float(v_over.get("stage1_prior_weight", vbase.get("stage1_prior_weight", 0.30)))
         if args.coverage_only and prior_w <= 0.0:
             return False

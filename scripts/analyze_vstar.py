@@ -24,6 +24,8 @@ from src.pipeline.runner import records
 PREFERRED_ORDER = (
     "single_same",
     "fixed_1.8",
+    "vstar_vwm_fusion",
+    "vstar_vwm_fusion_tight",
     "vstar_gist_single",
     "vstar_pure_search",
     "vstar_no_decomp",
@@ -357,7 +359,7 @@ def analyze_folder(
         f"V* Guided Visual Search ({spec.get('split', '?')}, budget={spec.get('budget', '?')}, n={len(all_ids)})",
         coverage_only=coverage_only,
     )
-    primary_vstar = next((m for m in ("vstar_gist_single", "vstar_direct") if m in by_method), None)
+    primary_vstar = next((m for m in ("vstar_vwm_fusion", "vstar_gist_single", "vstar_direct") if m in by_method), None)
     cases = (
         _plot_recovery_cases(by_method, primary_vstar, "fixed_1.8", fig_dir / "cases")
         if (not coverage_only and primary_vstar and "fixed_1.8" in by_method)

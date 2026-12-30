@@ -46,16 +46,33 @@ vstar:
   target_min_expand: 1.08       # gentle padding when Visual A* search box is already moderately sized
   stage1_keep_detail_scale: 1.85  # expansion for kept raw Stage-1 object boxes (matches fixed_1.8 sweet spot)
   stage1_keep_context_scale: 2.20 # fallback context expansion for kept Stage-1 relational boxes without landmark
+  min_crop_area_ratio: 0.09       # prevents 4% postage-stamp crops from slicing medium objects in half
   detail_max_area_ratio: 0.38   # cap non-relational single-target crop area so V* genuinely zooms in
   context_expand: 1.15          # padding around target+landmark union box
   fallback_context_expand: 1.45 # moderate fallback expansion when relational expression has no landmark
   max_context_area_ratio: 0.58  # strict area ceiling for target+landmark context crops
+  fusion_max_area_ratio: 0.55   # max image area for VWM dual-hypothesis union (H_gist U H_vstar)
+  fusion_override_margin: 0.08  # conservative matched-scale margin when opposite-corner hypotheses exceed fusion cap
   vwm_max_context_area_ratio: 0.65 # strict area ceiling for secondary view in dual-view VWM mode
   vwm_context_min_scale: 1.65   # ensures vwm secondary context view is strictly wider than tight view
   vwm_target_budget_ratio: 0.65 # local token split ratio for tight target view in "vwm" mode
 
 # Pre-defined ablation presets for systematic val_250 tuning & eval_500 reporting
 variants:
+  vstar_vwm_fusion:
+    description: "VWM Dual-Hypothesis Fusion (64+128): unbiased V* tree search + H_gist U H_vstar fusion for 4B Qwen resolution"
+    stage1_prior_weight: 0.0
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "fusion"
+    fusion_max_area_ratio: 0.55
+  vstar_vwm_fusion_tight:
+    description: "Compact VWM Fusion ablation (64+128): tighter 42% union cap (~19% mean area)"
+    stage1_prior_weight: 0.0
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "fusion"
+    fusion_max_area_ratio: 0.42
   vstar_gist_single:
     description: "Gist-Guided V* (64+128): matched-scale Stage-1 verification + cue decomposition + Visual A* + VWM single crop"
     stage1_prior_weight: 0.30

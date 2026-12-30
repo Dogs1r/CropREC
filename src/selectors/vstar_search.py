@@ -83,11 +83,13 @@ _ORDINAL_PATTERN = re.compile(
     r"\b(?:second|third|fourth|fifth|2nd|3rd|4th|5th)\b", re.IGNORECASE
 )
 
-_LEADING_FILLERS = re.compile(
-    r"^(?:please\s+|can you\s+|could you\s+)?"
-    r"(?:give me|get me|hand me|bring me|pass me|reach for|pick up|pick|grab|grasp|"
-    r"take|get|pass|find|locate|point to|select|fetch)?\s*"
-    r"(?:the\s+|a\s+|an\s+)?",
+_LEADING_POLITE = re.compile(
+    r"^(?:(?:could|would|can|will)\s+you\s+(?:please\s+)?|"
+    r"please\s+|"
+    r"i\s+(?:would\s+like|want|need|hope|wish)\s+(?:to\s+)?|"
+    r"(?:give|get|hand|bring|pass)\s+me\s+|"
+    r"(?:pick\s+up|reach\s+for|point\s+to|pick|grab|grasp|take|get|pass|find|locate|select|fetch|bring)\s+|"
+    r"(?:the|a|an)\s+)",
     re.IGNORECASE,
 )
 
@@ -140,7 +142,12 @@ class SearchCues:
 
 def _clean_phrase(text: str) -> str:
     text = _TRAILING_PUNCT.sub("", text.strip())
-    text = _LEADING_FILLERS.sub("", text).strip()
+    # Iteratively peel nested conversational wrappers ("would you please" + "bring me" + "the")
+    for _ in range(6):
+        updated = _LEADING_POLITE.sub("", text).strip()
+        if updated == text:
+            break
+        text = updated
     text = re.sub(r"^(?:which is|that is|located|positioned|sitting|lying)\s+", "", text, flags=re.I)
     text = re.sub(r"^(?:the|a|an)\s+", "", text, flags=re.I)
     for _ in range(3):
@@ -604,6 +611,22 @@ def _fit_enclosing_box(
     return [x1, y1, x1 + nw, y1 + nh]
 
 
+def _expand_to_min_area(
+    box: list[int],
+    image_size: tuple[int, int],
+    minimum: int,
+    min_area_ratio: float,
+) -> list[int]:
+    """Ensure a search crop is not clipped down to a tiny postage stamp (< min_area_ratio)."""
+    w, h = image_size
+    cur_area = area(box)
+    floor_area = w * h * min_area_ratio
+    if cur_area >= floor_area or floor_area <= 0 or cur_area <= 0:
+        return sanitize_crop_box(box, image_size, scale=1.0, minimum=minimum)
+    grow = math.sqrt(floor_area / cur_area)
+    return sanitize_crop_box(box, image_size, scale=grow, minimum=minimum)
+
+
 def _shrink_to_max_area(
     box: list[int],
     image_size: tuple[int, int],
@@ -672,6 +695,8 @@ class VisualWorkingMemory:
     search_steps: int
     early_stop_reason: str
     used_context_fallback: bool
+    fusion_used: bool = False
+    stage1_box: list[int] | None = None
     siglip_views: int = 0
     search_path_boxes: list[list[int]] = field(default_factory=list)
     step_traces: list[dict[str, Any]] = field(default_factory=list)
@@ -735,13 +760,19 @@ class VStarLiteSelector(BaseRegionSelector):
             landmark_indices.append(text_queries.index(lm))
 
         prior_w = float(v.get("stage1_prior_weight", 0.30))
+        vwm_mode = str(v.get("vwm_mode", "single"))
+        is_fusion = vwm_mode == "fusion"
         stage1_failed = bool(((inp.extra or {}).get("stage1") or {}).get("parse_failed"))
-        stage1_boxes = (
+        raw_stage1_boxes = (
             []
-            if stage1_failed or prior_w <= 0.0
+            if stage1_failed
             else [c["bbox"] for c in inp.candidates if c.get("bbox")]
         )
-        stage1_boxes = [b for b in stage1_boxes if 0 < area(b) < 0.92 * img_area]
+        raw_stage1_boxes = [b for b in raw_stage1_boxes if 0 < area(b) < 0.92 * img_area]
+        # In fusion mode, Stage 1 does NOT bias the search tree (stage1_prior_weight == 0.0),
+        # but is retained for VWM hypothesis fusion & matched-scale verification!
+        stage1_boxes = raw_stage1_boxes if prior_w > 0.0 else []
+        s1_for_verify = raw_stage1_boxes[0] if (raw_stage1_boxes and (prior_w > 0.0 or is_fusion)) else None
 
         grid_n = int(v.get("grid_size", 3))
         win_ratio = float(v.get("window_ratio", 0.45))
@@ -994,9 +1025,8 @@ class VStarLiteSelector(BaseRegionSelector):
             best_search_score - stage1_eval_score if stage1_eval_score is not None else None
         )
 
-        if stage1_eval_box is not None and prior_w > 0.0:
-            s1_raw = stage1_boxes[0]
-            # Construct identical-size verification windows around both centers (eliminates cross-scale bias)
+        if s1_for_verify is not None:
+            s1_raw = s1_for_verify
             bw = max(96, min(260, int(round(best_search_box[2] - best_search_box[0]))))
             bh = max(96, min(260, int(round(best_search_box[3] - best_search_box[1]))))
             s1_cx, s1_cy = 0.5 * (s1_raw[0] + s1_raw[2]), 0.5 * (s1_raw[1] + s1_raw[3])
@@ -1014,21 +1044,25 @@ class VStarLiteSelector(BaseRegionSelector):
             search_matched_sem = float(0.65 * m_scores[1, target_idx] + 0.35 * m_scores[1, 0])
             matched_sem_margin = search_matched_sem - stage1_matched_sem
 
-            # Overturn Stage 1 strictly via matched-scale visual evidence + peak prominence (no stale cross-scale gate!)
-            visual_override = matched_sem_margin > verify_margin and best_search_z >= min_rescue_z
-            if visual_override:
+            if is_fusion:
+                # Fusion mode keeps BOTH hypotheses for _assemble_proposals (no premature discard!)
                 final_target_box = best_search_box
                 final_target_score = best_search_score
-                jumped_from_stage1 = iou(best_search_box, s1_raw) < 0.25
             else:
-                final_target_box = [int(round(c)) for c in s1_raw]
-                final_target_score = stage1_eval_score if stage1_eval_score is not None else stage1_matched_sem
-                kept_stage1 = True
+                visual_override = matched_sem_margin > verify_margin and best_search_z >= min_rescue_z
+                if visual_override:
+                    final_target_box = best_search_box
+                    final_target_score = best_search_score
+                    jumped_from_stage1 = iou(best_search_box, s1_raw) < 0.25
+                else:
+                    final_target_box = [int(round(c)) for c in s1_raw]
+                    final_target_score = stage1_eval_score if stage1_eval_score is not None else stage1_matched_sem
+                    kept_stage1 = True
         else:
             final_target_box = best_search_box
             final_target_score = best_search_score
 
-        if best_landmark_box is None and use_decomp and inp.reference_objects and prior_w > 0.0:
+        if best_landmark_box is None and use_decomp and inp.reference_objects and (prior_w > 0.0 or is_fusion):
             ref_box = inp.reference_objects[0].get("bbox")
             if ref_box and area(ref_box) > 0:
                 best_landmark_box = [int(round(c)) for c in ref_box]
@@ -1050,6 +1084,8 @@ class VStarLiteSelector(BaseRegionSelector):
             matched_sem_margin=matched_sem_margin,
             kept_stage1=kept_stage1,
             jumped_from_stage1=jumped_from_stage1,
+            fusion_used=False,
+            stage1_box=[int(round(c)) for c in s1_for_verify] if s1_for_verify is not None else None,
             landmark_box=best_landmark_box,
             landmark_score=float(best_landmark_score),
             landmark_z=float(best_landmark_z),
@@ -1091,13 +1127,16 @@ class VStarLiteSelector(BaseRegionSelector):
             else False
         )
 
+        min_area_r = float(v.get("min_crop_area_ratio", 0.09))
         if vwm.kept_stage1:
             detail_scale = float(v.get("stage1_keep_detail_scale", 1.85))
             rel_fallback_scale = float(v.get("stage1_keep_context_scale", 2.20))
+            tight_raw = sanitize_crop_box(vwm.target_box, inp.image_size, scale=detail_scale, minimum=minimum)
         else:
             detail_scale = self._size_adaptive_scale(vwm.target_box, inp.image_size)
             rel_fallback_scale = fallback_ctx
-        tight_raw = sanitize_crop_box(vwm.target_box, inp.image_size, scale=detail_scale, minimum=minimum)
+            tight_raw = sanitize_crop_box(vwm.target_box, inp.image_size, scale=detail_scale, minimum=minimum)
+            tight_raw = _expand_to_min_area(tight_raw, inp.image_size, minimum, min_area_r)
         tight_box = _shrink_to_max_area(tight_raw, inp.image_size, minimum, detail_max)
 
         if vwm.landmark_box is not None and has_rel:
@@ -1133,6 +1172,32 @@ class VStarLiteSelector(BaseRegionSelector):
                 CropProposal(tight_box, b_tight, tag=f"{self.name}_target"),
                 CropProposal(context_box, b_ctx, tag=f"{self.name}_context"),
             ]
+
+        if vwm_mode == "fusion":
+            # VWM Dual-Hypothesis Fusion: preserve BOTH Stage-1 Gist and unbiased V* Search
+            # inside one compact high-res view so 4B Qwen3.5 resolves ambiguity directly.
+            vstar_hyp = context_box if has_rel else tight_box
+            if vwm.stage1_box is not None:
+                s1_scale = float(
+                    v.get("stage1_keep_context_scale", 2.20)
+                    if has_rel
+                    else v.get("stage1_keep_detail_scale", 1.85)
+                )
+                s1_hyp = sanitize_crop_box(vwm.stage1_box, inp.image_size, scale=s1_scale, minimum=minimum)
+                fused = sanitize_crop_box(union([s1_hyp, vstar_hyp]), inp.image_size, scale=1.05, minimum=minimum)
+                max_fusion = float(v.get("fusion_max_area_ratio", 0.55))
+                if area(fused) <= img_area * max_fusion:
+                    vwm.fusion_used = True
+                    return [CropProposal(fused, inp.budget_local, tag=self.name)]
+                # Opposite-corner hypotheses exceed fusion cap: conservative matched-scale tie-break
+                ov_margin = float(v.get("fusion_override_margin", 0.08))
+                min_z = float(v.get("stage1_min_rescue_z", 1.00))
+                if (vwm.matched_sem_margin or 0.0) > ov_margin and vwm.peak_z >= min_z:
+                    vwm.jumped_from_stage1 = iou(vstar_hyp, vwm.stage1_box) < 0.25
+                    return [CropProposal(vstar_hyp, inp.budget_local, tag=self.name)]
+                vwm.kept_stage1 = True
+                return [CropProposal(s1_hyp, inp.budget_local, tag=self.name)]
+            return [CropProposal(vstar_hyp, inp.budget_local, tag=self.name)]
 
         chosen_box = context_box if has_rel else tight_box
         return [CropProposal(chosen_box, inp.budget_local, tag=self.name)]

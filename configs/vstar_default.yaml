@@ -1,0 +1,89 @@
+# CropREC Phase 2: V* (Guided Visual Search + Visual Working Memory) Configuration
+# Strictly aligns with configs/phase1_v2_calibrated.yaml budgets, splits, and frozen Qwen3.5-4B.
+
+base_config: "configs/phase1_v2_calibrated.yaml"
+
+vstar:
+  # Lightweight frozen vision-language cue scorer (same 203M encoder as CropVLM for fair comparison)
+  scorer_model_id: "google/siglip-base-patch16-224"
+  scorer_revision: "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
+  scorer_local_dir: "data/siglip"
+  scorer_device: "auto" # auto -> cuda if available, else mps, else cpu
+  scorer_dtype: "auto"  # auto -> bfloat16 (if CUDA supported) else float16 on cuda, float32 on mps/cpu
+
+  # Visual A* priority-queue tree search parameters (adapted from penghao-wu/vstar to 640x480 REC)
+  grid_size: 3                  # 3x3 overlapping inspection windows per popped node (9 crops/step)
+  window_ratio: 0.45            # sub-window side fraction relative to current node
+  heatmap_res: 24               # internal spatial heatmap resolution per node
+  subpatch_overlap: 0.12        # overlap ratio for 4-way aspect-adaptive split (prevents cutting seam objects)
+  smallest_size: 140            # stop subdividing when min(w, h) <= smallest_size px (for 640x480 scenes)
+  max_steps: 4                  # maximum priority-queue expansions per image (caps latency)
+
+  # Scale-invariant z-score thresholds (evaluated per winning window, not borrowed across windows)
+  target_prominence_z: 1.15     # minimum target-cue peak z-score before switching to contextual cue
+  target_prominence_decay: 0.85 # per-level prominence z-score decay
+  landmark_prominence_z: 1.00   # minimum Level-1 landmark peak z-score to trust a detected landmark
+  early_stop_z: 1.85            # early-stop z-score on the WINNING window's own semantic score
+  early_stop_min_score: 0.22    # minimum calibrated raw semantic score required for early stop
+  max_stop_area_ratio: 0.15     # strictly < window_ratio^2 (0.2025) so V* always refines >= 1 tree level
+
+  # Cue fusion & matched-scale Stage-1 verification gate
+  use_phrase_decomposition: true
+  use_relation_cropping: true   # decoupled knob so phrase decomposition & relation cropping can be ablated cleanly
+  target_weight: 0.55           # weight of target noun-phrase cue heatmap
+  full_expr_weight: 0.25        # weight of full referring-expression heatmap
+  context_weight: 0.20          # weight of landmark + spatial-relation contextual field
+  context_fallback_weight: 0.65 # contextual field weight when target cue is weak at coarse scale
+  stage1_prior_weight: 0.30     # soft Stage-1 gist prior weight (0.0 for Pure V* / zero-Stage-1 mode)
+  stage1_prior_sigma: 0.20      # Gaussian spatial prior std (normalized to full image size)
+  stage1_verify_margin: 0.03    # matched-scale pure semantic margin required to override Stage 1
+  stage1_min_rescue_z: 1.00     # minimum visual prominence z-score required to override Stage 1 (blocks flat-score flips)
+  relation_sharpness: 2.5       # directional preference strength for spatial relation fields
+
+  # Visual Working Memory (VWM) crop assembly (area-controlled across ALL crops)
+  vwm_mode: "single"            # "single" (local_only fused view) or "vwm" (tight + strictly wider context dual crop)
+  target_small_expand: 1.45     # expansion when Visual A* search box is small (< 8% image area)
+  target_min_expand: 1.08       # gentle padding when Visual A* search box is already moderately sized
+  stage1_keep_detail_scale: 1.85  # expansion for kept raw Stage-1 object boxes (matches fixed_1.8 sweet spot)
+  stage1_keep_context_scale: 2.20 # fallback context expansion for kept Stage-1 relational boxes without landmark
+  detail_max_area_ratio: 0.38   # cap non-relational single-target crop area so V* genuinely zooms in
+  context_expand: 1.15          # padding around target+landmark union box
+  fallback_context_expand: 1.45 # moderate fallback expansion when relational expression has no landmark
+  max_context_area_ratio: 0.58  # strict area ceiling for target+landmark context crops
+  vwm_max_context_area_ratio: 0.65 # strict area ceiling for secondary view in dual-view VWM mode
+  vwm_context_min_scale: 1.65   # ensures vwm secondary context view is strictly wider than tight view
+  vwm_target_budget_ratio: 0.65 # local token split ratio for tight target view in "vwm" mode
+
+# Pre-defined ablation presets for systematic val_250 tuning & eval_500 reporting
+variants:
+  vstar_gist_single:
+    description: "Gist-Guided V* (64+128): matched-scale Stage-1 verification + cue decomposition + Visual A* + VWM single crop"
+    stage1_prior_weight: 0.30
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "single"
+  vstar_pure_search:
+    description: "No-Gist V* ablation (64+128): disables Stage-1 prior & gate to measure pure visual search"
+    stage1_prior_weight: 0.0
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "single"
+  vstar_no_decomp:
+    description: "No-Relation-Processing ablation (64+128): disables phrase decomposition (raw text) and relational cropping"
+    stage1_prior_weight: 0.30
+    use_phrase_decomposition: false
+    use_relation_cropping: false
+    vwm_mode: "single"
+  vstar_gist_vwm:
+    description: "Dual-View VWM ablation (64+128): allocates local budget to [tight target, strictly wider context]"
+    stage1_prior_weight: 0.30
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "vwm"
+  vstar_direct:
+    description: "Pure V* (0+B): replaces Stage-1 Qwen pass with lightweight V* search; all B Qwen tokens go to VWM"
+    stage1_prior_weight: 0.0
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "single"
+    zero_stage1: true

@@ -364,7 +364,17 @@ def test_vstar_no_decomp_does_not_leak_has_relation():
 
 @pytest.mark.parametrize(
     "variant",
-    ["vstar_vwm_fusion", "vstar_vwm_fusion_tight", "vstar_gist_single", "vstar_pure_search", "vstar_no_decomp", "vstar_gist_vwm", "vstar_direct"],
+    [
+        "vstar_selective",
+        "vstar_cascade",
+        "vstar_vwm_fusion",
+        "vstar_vwm_fusion_tight",
+        "vstar_gist_single",
+        "vstar_pure_search",
+        "vstar_no_decomp",
+        "vstar_gist_vwm",
+        "vstar_direct",
+    ],
 )
 def test_all_variants_budget_bounds_and_zero_gt_leakage(variant):
     im = Image.new("RGB", (640, 480), color=(120, 120, 120))
@@ -504,3 +514,186 @@ def test_staged_writer_manifest_validation_and_rescue_vs_harm_analysis(tmp_path)
     assert rep["n_common"] == 2 and rep["n_expected"] == 2 and not rep["warnings"]
     assert rep["groups"]["stage1_zero_iou"]["paired"]["vstar_direct"]["fixed_1.8"]["wins"] == 1
     assert (dest / "figures" / "vstar_methods_b192.png").exists()
+
+
+def test_search_confidence_last_margin_and_selective_routing():
+    cfg = yaml.safe_load(Path("configs/phase1_v2_calibrated.yaml").read_text())
+    vcfg = yaml.safe_load(Path("configs/vstar_default.yaml").read_text())
+
+    # 1. High-confidence scene -> local crop with full budget, not escalated
+    im_clear = Image.new("RGB", (640, 480), color=(120, 120, 120))
+    ImageDraw.Draw(im_clear).rectangle([420, 260, 500, 340], fill=(245, 15, 15))
+    sel_hi = build_vstar_selector(cfg, vcfg, "vstar_selective", scorer=RealisticSigLIPScorer())
+    inp_hi = SelectorInput(
+        "sel_hi", (640, 480), "the red cube", [{"bbox": [0, 0, 640, 480]}], [], 192,
+        {"has_relation": False, "image": im_clear},
+    )
+    props_hi = sel_hi.select(inp_hi)
+    vwm_hi = sel_hi.last_vwm
+    assert vwm_hi is not None
+    last_wins = [w for w in vwm_hi.step_traces[-1]["windows"] if not w["is_stage1_probe"]]
+    sems = sorted([w["sem_score"] for w in last_wins], reverse=True)
+    assert vwm_hi.last_margin == pytest.approx(sems[0] - sems[1], abs=1e-3)
+    assert vwm_hi.search_confidence == pytest.approx(vwm_hi.semantic_score + vwm_hi.last_margin, abs=1e-6)
+    assert vwm_hi.search_confidence >= 0.24
+    assert vwm_hi.escalated is False
+    assert len(props_hi) == 1 and props_hi[0].token_budget == 192 and props_hi[0].tag == "vstar_selective_local"
+    assert props_hi[0].bbox != [0, 0, 640, 480]
+
+    # 2. Ambiguous / flat scene (sem=0.19, margin=0.0 -> conf=0.19 < 0.24) -> full image fallback
+    sel_lo = build_vstar_selector(cfg, vcfg, "vstar_selective", scorer=FlatConstantScorer())
+    inp_lo = SelectorInput(
+        "sel_lo", (640, 480), "the red cube", [{"bbox": [0, 0, 640, 480]}], [], 192,
+        {"has_relation": False, "image": im_clear},
+    )
+    props_lo = sel_lo.select(inp_lo)
+    vwm_lo = sel_lo.last_vwm
+    assert vwm_lo is not None
+    assert vwm_lo.last_margin == pytest.approx(0.0, abs=1e-6)
+    assert vwm_lo.search_confidence == pytest.approx(0.19, abs=1e-6)
+    assert vwm_lo.escalated is True
+    assert len(props_lo) == 1 and props_lo[0].bbox == [0, 0, 640, 480]
+    assert props_lo[0].token_budget == 192 and props_lo[0].tag == "vstar_selective_global"
+
+
+def test_cascade_on_demand_stage1_and_budget_accounting(tmp_path):
+    from scripts.run_vstar_eval import _run_cascade
+
+    cfg = yaml.safe_load(Path("configs/phase1_v2_calibrated.yaml").read_text())
+    vcfg = yaml.safe_load(Path("configs/vstar_default.yaml").read_text())
+
+    # High-conf image (bright red target) vs low-conf image (flat gray -> no visual peak)
+    im_hi_path = tmp_path / "hi.jpg"
+    im_hi = Image.new("RGB", (640, 480), color=(120, 120, 120))
+    ImageDraw.Draw(im_hi).rectangle([420, 260, 500, 340], fill=(245, 15, 15))
+    im_hi.save(im_hi_path)
+
+    im_lo_path = tmp_path / "lo.jpg"
+    im_lo = Image.new("RGB", (640, 480), color=(128, 128, 128))
+    im_lo.save(im_lo_path)
+
+    rows = [
+        {
+            "sample_id": "hi_1", "split": "test", "image_path": str(im_hi_path), "width": 640, "height": 480,
+            "expression": "the red square", "gt_bbox": [420, 260, 500, 340],
+            "meta": {"slice": "detail_heavy", "has_relation": False},
+        },
+        {
+            "sample_id": "lo_1", "split": "test", "image_path": str(im_lo_path), "width": 640, "height": 480,
+            "expression": "the red square", "gt_bbox": [100, 100, 180, 180],
+            "meta": {"slice": "context_heavy", "has_relation": False},
+        },
+    ]
+
+    class FakeBatchModel:
+        def __init__(self):
+            self.stage1_calls = 0
+            self.single_full_calls = 0
+            self.stage2_calls = []
+
+        def call_batch(self, jobs):
+            outs = []
+            for img, bud, ptxt, is_local in jobs:
+                if '"candidates"' in ptxt:
+                    self.stage1_calls += 1
+                    outs.append({
+                        "raw_text": '{"candidates":[{"bbox_2d":[150,200,300,400],"score":0.9}],"reference_objects":[]}',
+                        "total_visual_tokens": bud,
+                        "visual_tokens_per_image": [bud],
+                        "resized_sizes": [img.size],
+                        "latency_ms": 25.0,
+                    })
+                else:
+                    if not is_local:
+                        self.single_full_calls += 1
+                    self.stage2_calls.append(bud)
+                    outs.append({
+                        "raw_text": '{"bbox_2d":[200,200,800,800]}',
+                        "total_visual_tokens": bud,
+                        "visual_tokens_per_image": [bud],
+                        "resized_sizes": [img.size],
+                        "latency_ms": 15.0,
+                    })
+            return outs
+
+    for budget in (192, 128):
+        sel = build_vstar_selector(cfg, vcfg, "vstar_cascade", scorer=RealisticSigLIPScorer())
+        model = FakeBatchModel()
+        dest = tmp_path / f"cascade_b{budget}"
+        dest.mkdir(parents=True)
+        cache_path = tmp_path / f"cache_b{budget}" / "stage1.jsonl"
+        _run_cascade(
+            method="vstar_cascade",
+            selector=sel,
+            method_spec={"method": "vstar_cascade", "budget": budget, "stage1_tag": "t1"},
+            rows=rows,
+            stages_preloaded=None,
+            stage1_cache_path=cache_path,
+            staging_s1=None,
+            manifest_hash="mhash",
+            hash_cache={"hi_1": "h1", "lo_1": "h2"},
+            seen={"train": set(), "val": set()},
+            cfg=cfg,
+            model=model,
+            dest=dest,
+            staging_dest=None,
+            budget=budget,
+            batch_size=8,
+            coverage_only=False,
+        )
+        recs = {r["sample_id"]: r for r in map(json.loads, (dest / "vstar_cascade.jsonl").read_text().splitlines())}
+        # Stage 1 MUST only be called for the low-confidence sample (1 call, NOT 2!)
+        assert model.stage1_calls == 1
+        assert recs["hi_1"]["escalated"] is False
+        assert recs["hi_1"]["visual_tokens_stage1"] == 0
+        assert recs["hi_1"]["visual_tokens_stage2"] == budget
+        assert recs["hi_1"]["visual_tokens_total"] <= budget
+        assert recs["hi_1"]["latency_ms"] == pytest.approx(15.0)
+        assert recs["hi_1"]["search_confidence"] >= 0.24
+
+        assert recs["lo_1"]["escalated"] is True
+        assert recs["lo_1"]["visual_tokens_stage1"] == 64
+        assert recs["lo_1"]["visual_tokens_stage2"] == budget - 64
+        assert recs["lo_1"]["visual_tokens_total"] == budget
+        assert recs["lo_1"]["latency_ms"] == pytest.approx(40.0)
+        assert recs["lo_1"]["search_confidence"] < 0.24
+        assert recs["lo_1"]["union_crop_area_ratio"] < 0.75
+
+    # Also verify analyze_folder handles vstar_selective & vstar_cascade + latency pareto chart
+    from scripts.analyze_vstar import analyze_folder
+    from scripts.run_vstar_eval import _run_two_stage_single_view
+
+    dest_192 = tmp_path / "cascade_b192"
+    (dest_192 / "spec.json").write_text(json.dumps({"split": "val", "budget": 192, "coverage_only": False}))
+    sel_s = build_vstar_selector(cfg, vcfg, "vstar_selective", scorer=RealisticSigLIPScorer())
+    model_s = FakeBatchModel()
+    _run_two_stage_single_view(
+        method="vstar_selective",
+        selector=sel_s,
+        method_spec={"method": "vstar_selective", "budget": 192, "stage1_tag": ""},
+        rows=rows,
+        stages=None,
+        hash_cache={"hi_1": "h1", "lo_1": "h2"},
+        seen={"train": set(), "val": set()},
+        cfg=cfg,
+        model=model_s,
+        dest=dest_192,
+        staging_dest=None,
+        budget=192,
+        batch_size=8,
+        zero_stage1=True,
+        coverage_only=False,
+    )
+    # Selective full-image branch sends is_local=False (matching single_same), local branch sends is_local=True
+    assert model_s.stage1_calls == 0 and model_s.single_full_calls == 1 and model_s.stage2_calls == [192, 192]
+    sel_recs = {r["sample_id"]: r for r in map(json.loads, (dest_192 / "vstar_selective.jsonl").read_text().splitlines())}
+    assert sel_recs["hi_1"]["escalated"] is False and sel_recs["hi_1"]["visual_tokens_stage1"] == 0
+    assert sel_recs["lo_1"]["escalated"] is True and sel_recs["lo_1"]["crops"][0]["bbox"] == [0, 0, 640, 480]
+    assert sel_recs["lo_1"]["visual_tokens_stage1"] == 0 and sel_recs["lo_1"]["visual_tokens_total"] == 192
+    assert json.loads((dest_192 / "vstar_selective.spec.json").read_text())["stage1_tag"] == ""
+    assert json.loads((dest_192 / "vstar_cascade.spec.json").read_text())["stage1_tag"] == "t1"
+
+    rep = analyze_folder(dest_192)
+    assert rep["groups"]["all"]["scores"]["vstar_selective"]["escalate_rate"] == pytest.approx(0.5)
+    assert rep["groups"]["all"]["scores"]["vstar_cascade"]["escalate_rate"] == pytest.approx(0.5)
+    assert (dest_192 / "figures" / "vstar_latency_b192.png").exists()

@@ -24,6 +24,8 @@ from src.pipeline.runner import records
 PREFERRED_ORDER = (
     "single_same",
     "fixed_1.8",
+    "vstar_selective",
+    "vstar_cascade",
     "vstar_vwm_fusion",
     "vstar_vwm_fusion_tight",
     "vstar_gist_single",
@@ -40,6 +42,7 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     areas = [r.get("crop_area_ratio", 1.0) for r in rows]
     ctx_areas = [r["context_crop_area_ratio"] for r in rows if r.get("context_crop_area_ratio") is not None]
     union_areas = [r.get("union_crop_area_ratio", r.get("crop_area_ratio", 1.0)) for r in rows]
+    confs = [r["search_confidence"] for r in rows if r.get("search_confidence") is not None]
     return {
         "n": len(rows),
         "acc05": mean(r["iou"] >= 0.5 for r in rows),
@@ -59,10 +62,14 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "latency_ms": mean(r["latency_ms"] for r in rows),
         "latency_mode": rows[0].get("latency_mode", "unknown"),
         "search_ms": mean(r.get("search_ms", 0.0) for r in rows),
+        "total_ms": mean(float(r["latency_ms"]) + float(r.get("search_ms", 0.0)) for r in rows),
         "search_steps": mean(r.get("search_steps", 0.0) for r in rows),
         "siglip_views": mean(r.get("siglip_views", 0.0) for r in rows),
         "keep_s1_rate": mean(bool(r.get("kept_stage1", False)) for r in rows),
         "jump_rate": mean(bool(r.get("jumped_from_stage1", False)) for r in rows),
+        "escalate_rate": mean(bool(r.get("escalated", False)) for r in rows),
+        "fusion_rate": mean(bool(r.get("fusion_used", False)) for r in rows),
+        "mean_confidence": mean(confs) if confs else None,
     }
 
 
@@ -148,6 +155,46 @@ def _plot_methods(summary_all: dict[str, dict[str, Any]], out_path: Path, title:
     ax.set_title(title, fontsize=12.5, fontweight="bold")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.legend(frameon=False, fontsize=10)
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
+def _plot_latency_pareto(summary_all: dict[str, dict[str, Any]], out_path: Path, title: str) -> None:
+    methods = [m for m, st in summary_all.items() if "serial" not in st.get("latency_mode", "")]
+    if len(methods) < 2:
+        return
+    fig, ax = plt.subplots(figsize=(8.2, 5.0), dpi=180)
+    palette = {
+        "single_same": "#475569",
+        "fixed_1.8": "#94A3B8",
+        "vstar_selective": "#2563EB",
+        "vstar_cascade": "#059669",
+        "vstar_vwm_fusion": "#D97706",
+        "vstar_direct": "#7C3AED",
+    }
+    for m in methods:
+        st = summary_all[m]
+        x_ms = st["total_ms"]
+        y_acc = 100.0 * st["acc05"]
+        color = palette.get(m, "#0F766E")
+        marker = "*" if m == "vstar_selective" else ("D" if m == "vstar_cascade" else "o")
+        size = 220 if m == "vstar_selective" else 110
+        ax.scatter(x_ms, y_acc, s=size, c=color, marker=marker, zorder=4, edgecolors="white", linewidths=1.0)
+        ax.annotate(
+            f"{m}\n({y_acc:.1f}%, {x_ms:.0f}ms)",
+            (x_ms, y_acc),
+            textcoords="offset points",
+            xytext=(8, 6),
+            fontsize=8.5,
+            fontweight="bold" if m in ("vstar_selective", "vstar_cascade") else "normal",
+            color=color,
+        )
+    ax.set_xlabel("Total Per-Sample Latency: VLM + SigLIP Search (ms)", fontsize=10.5)
+    ax.set_ylabel("Acc@0.5 (%)", fontsize=10.5)
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.grid(True, linestyle="--", alpha=0.35)
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path)
@@ -345,8 +392,11 @@ def analyze_folder(
                 if not m.startswith("vstar_"):
                     continue
                 paired[m] = {}
-                for ctrl in ("single_same", "fixed_1.8"):
-                    if ctrl in by_method:
+                ctrls = ["single_same", "fixed_1.8"]
+                if m in ("vstar_selective", "vstar_cascade"):
+                    ctrls.extend(["vstar_vwm_fusion", "vstar_direct"])
+                for ctrl in ctrls:
+                    if ctrl in by_method and ctrl != m:
                         paired[m][ctrl] = _paired_bootstrap(by_method[m], by_method[ctrl], sids, threshold=0.5)
         report["groups"][gname] = {"scores": scores, "paired": paired}
 
@@ -359,7 +409,16 @@ def analyze_folder(
         f"V* Guided Visual Search ({spec.get('split', '?')}, budget={spec.get('budget', '?')}, n={len(all_ids)})",
         coverage_only=coverage_only,
     )
-    primary_vstar = next((m for m in ("vstar_vwm_fusion", "vstar_gist_single", "vstar_direct") if m in by_method), None)
+    if not coverage_only:
+        _plot_latency_pareto(
+            report["groups"]["all"]["scores"],
+            fig_dir / f"vstar_latency_b{spec.get('budget', 'x')}.png",
+            f"Accuracy vs. Total Latency ({spec.get('split', '?')}, budget={spec.get('budget', '?')}, n={len(all_ids)})",
+        )
+    primary_vstar = next(
+        (m for m in ("vstar_selective", "vstar_cascade", "vstar_vwm_fusion", "vstar_gist_single", "vstar_direct") if m in by_method),
+        None,
+    )
     cases = (
         _plot_recovery_cases(by_method, primary_vstar, "fixed_1.8", fig_dir / "cases")
         if (not coverage_only and primary_vstar and "fixed_1.8" in by_method)
@@ -386,8 +445,8 @@ def analyze_folder(
         "",
         "## 1. Overall Results (Including Dual-View Area Audit & External Search Cost)",
         "",
-        "| Method | n | Acc@0.5 | Acc@0.75 | mIoU | Cov≥0.5 | Cov≥0.95 | Primary Area | Union Area | Ctx Area | Near-Full (≥75%) | Qwen Tokens | SigLIP Views | Search ms | VLM ms | Jump% |",
-        "|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
+        "| Method | n | Acc@0.5 | Acc@0.75 | mIoU | Cov≥0.5 | Cov≥0.95 | Primary Area | Union Area | Ctx Area | Near-Full (≥75%) | Qwen Tokens | SigLIP Views | Search ms | VLM ms | Tot ms | Esc% | Jump% |",
+        "|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|",
     ]
     for m, st in report["groups"]["all"]["scores"].items():
         vlm_note = f"{st['latency_ms']:.1f}*" if "serial" in st["latency_mode"] else f"{st['latency_ms']:.1f}"
@@ -397,10 +456,11 @@ def analyze_folder(
             f"{st['cov50']:.1%} | {st['cov95']:.1%} | {st['mean_crop_area']:.1%} | {st['mean_union_area']:.1%} | "
             f"{ctx_str} | {st['pct_near_full']:.1%} | "
             f"{st['tokens_total']:.1f} ({st['tokens_s1']:.0f}+{st['tokens_s2']:.0f}) | "
-            f"{st['siglip_views']:.1f} | {st['search_ms']:.1f} | {vlm_note} | {st['jump_rate']:.1%} |"
+            f"{st['siglip_views']:.1f} | {st['search_ms']:.1f} | {vlm_note} | {st['total_ms']:.1f} | "
+            f"{st['escalate_rate']:.1%} | {st['jump_rate']:.1%} |"
         )
     lines.append(
-        "\n> `*` = serial multi-view Stage-2 (`Qwen.call`) + amortized Stage-1. `Cov≥0.5` is strictly on `crops[0]` (prediction frame). `Jump%` = fraction of samples where V* moved off Stage 1 (`IoU < 0.25`), NOT guaranteed rescue."
+        "\n> `*` = serial multi-view Stage-2 (`Qwen.call`) + amortized Stage-1. `Cov≥0.5` is strictly on `crops[0]` (prediction frame). `Esc%` = Search-First low-confidence escalation rate (`search_confidence < tau`, full-image fallback for `vstar_selective` or on-demand Stage-1+fusion for `vstar_cascade`). `Jump%` = fraction of samples where V* moved off Stage 1 (`IoU < 0.25`), NOT guaranteed rescue."
     )
 
     if not coverage_only and report["groups"]["all"]["paired"]:

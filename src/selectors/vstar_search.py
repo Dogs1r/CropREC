@@ -695,6 +695,9 @@ class VisualWorkingMemory:
     search_steps: int
     early_stop_reason: str
     used_context_fallback: bool
+    last_margin: float = 0.0
+    search_confidence: float = 0.0
+    escalated: bool = False
     fusion_used: bool = False
     stage1_box: list[int] | None = None
     siglip_views: int = 0
@@ -762,6 +765,8 @@ class VStarLiteSelector(BaseRegionSelector):
         prior_w = float(v.get("stage1_prior_weight", 0.30))
         vwm_mode = str(v.get("vwm_mode", "single"))
         is_fusion = vwm_mode == "fusion"
+        is_selective = vwm_mode == "selective"
+        is_cascade = vwm_mode == "cascade"
         stage1_failed = bool(((inp.extra or {}).get("stage1") or {}).get("parse_failed"))
         raw_stage1_boxes = (
             []
@@ -769,10 +774,10 @@ class VStarLiteSelector(BaseRegionSelector):
             else [c["bbox"] for c in inp.candidates if c.get("bbox")]
         )
         raw_stage1_boxes = [b for b in raw_stage1_boxes if 0 < area(b) < 0.92 * img_area]
-        # In fusion mode, Stage 1 does NOT bias the search tree (stage1_prior_weight == 0.0),
-        # but is retained for VWM hypothesis fusion & matched-scale verification!
+        # In fusion/cascade mode, Stage 1 does NOT bias the search tree (stage1_prior_weight == 0.0),
+        # and in cascade mode it is only consulted when search_confidence < confidence_threshold.
         stage1_boxes = raw_stage1_boxes if prior_w > 0.0 else []
-        s1_for_verify = raw_stage1_boxes[0] if (raw_stage1_boxes and (prior_w > 0.0 or is_fusion)) else None
+        s1_candidate = raw_stage1_boxes[0] if raw_stage1_boxes else None
 
         grid_n = int(v.get("grid_size", 3))
         win_ratio = float(v.get("window_ratio", 0.45))
@@ -808,6 +813,7 @@ class VStarLiteSelector(BaseRegionSelector):
         best_search_sem = -1.0
         best_search_ctx_bonus = 0.0
         best_search_z = 0.0
+        last_margin = 0.0
 
         stage1_eval_box: list[int] | None = None
         stage1_eval_score: float | None = None
@@ -910,6 +916,10 @@ class VStarLiteSelector(BaseRegionSelector):
 
             # Compute per-window fused semantic score & OWN per-window z-score (fixes P0-2!)
             sem_vec = 0.65 * target_vec + 0.35 * full_vec
+            grid_sems_sorted = np.sort(sem_vec[:grid_len])[::-1]
+            last_margin = (
+                float(grid_sems_sorted[0] - grid_sems_sorted[1]) if len(grid_sems_sorted) >= 2 else 0.0
+            )
             grid_sem_z = _zscores(sem_vec[:grid_len])
             ctx_weight_cand = 0.25 if has_context else 0.0
 
@@ -1015,6 +1025,18 @@ class VStarLiteSelector(BaseRegionSelector):
             if queue.empty() and len(search_path) < max_steps:
                 early_stop_reason = "queue_exhausted"
 
+        # Search-First confidence = peak semantic match + final-level top1-top2 decision margin
+        search_confidence = float(best_search_sem + last_margin)
+        conf_thresh = float(v.get("confidence_threshold", 0.24))
+        escalated = (is_selective or is_cascade) and (search_confidence < conf_thresh)
+
+        # Determine whether Stage-1 matched-scale verification runs now
+        use_s1_now = (
+            s1_candidate is not None
+            and (prior_w > 0.0 or is_fusion or (is_cascade and escalated))
+        )
+        s1_for_verify = s1_candidate if use_s1_now else None
+
         # Matched-Scale Visual-Evidence Verification Gate (fixes P0-1 & P0-3!)
         kept_stage1 = False
         jumped_from_stage1 = False
@@ -1027,25 +1049,13 @@ class VStarLiteSelector(BaseRegionSelector):
 
         if s1_for_verify is not None:
             s1_raw = s1_for_verify
-            bw = max(96, min(260, int(round(best_search_box[2] - best_search_box[0]))))
-            bh = max(96, min(260, int(round(best_search_box[3] - best_search_box[1]))))
-            s1_cx, s1_cy = 0.5 * (s1_raw[0] + s1_raw[2]), 0.5 * (s1_raw[1] + s1_raw[3])
-            vs_cx = 0.5 * (best_search_box[0] + best_search_box[2])
-            vs_cy = 0.5 * (best_search_box[1] + best_search_box[3])
-            s1_matched_box = _centered_box(s1_cx, s1_cy, bw, bh, (w, h))
-            vs_matched_box = _centered_box(vs_cx, vs_cy, bw, bh, (w, h))
-
-            m_scores = self.scorer.score_views(
-                [image.crop(tuple(s1_matched_box)), image.crop(tuple(vs_matched_box))],
-                text_queries,
+            stage1_matched_sem, search_matched_sem, matched_sem_margin = self._matched_scale_verify(
+                image, s1_raw, best_search_box, text_queries, target_idx
             )
             siglip_views += 2
-            stage1_matched_sem = float(0.65 * m_scores[0, target_idx] + 0.35 * m_scores[0, 0])
-            search_matched_sem = float(0.65 * m_scores[1, target_idx] + 0.35 * m_scores[1, 0])
-            matched_sem_margin = search_matched_sem - stage1_matched_sem
 
-            if is_fusion:
-                # Fusion mode keeps BOTH hypotheses for _assemble_proposals (no premature discard!)
+            if is_fusion or is_cascade:
+                # Fusion/escalated-cascade keeps BOTH hypotheses for _assemble_proposals
                 final_target_box = best_search_box
                 final_target_score = best_search_score
             else:
@@ -1062,7 +1072,9 @@ class VStarLiteSelector(BaseRegionSelector):
             final_target_box = best_search_box
             final_target_score = best_search_score
 
-        if best_landmark_box is None and use_decomp and inp.reference_objects and (prior_w > 0.0 or is_fusion):
+        if best_landmark_box is None and use_decomp and inp.reference_objects and (
+            prior_w > 0.0 or is_fusion or (is_cascade and escalated)
+        ):
             ref_box = inp.reference_objects[0].get("bbox")
             if ref_box and area(ref_box) > 0:
                 best_landmark_box = [int(round(c)) for c in ref_box]
@@ -1084,6 +1096,9 @@ class VStarLiteSelector(BaseRegionSelector):
             matched_sem_margin=matched_sem_margin,
             kept_stage1=kept_stage1,
             jumped_from_stage1=jumped_from_stage1,
+            last_margin=float(last_margin),
+            search_confidence=search_confidence,
+            escalated=escalated,
             fusion_used=False,
             stage1_box=[int(round(c)) for c in s1_for_verify] if s1_for_verify is not None else None,
             landmark_box=best_landmark_box,
@@ -1097,6 +1112,81 @@ class VStarLiteSelector(BaseRegionSelector):
             step_traces=step_traces,
             search_ms=elapsed_ms,
         )
+
+    def _matched_scale_verify(
+        self,
+        image: Image.Image,
+        s1_raw: list[int],
+        best_search_box: list[int],
+        text_queries: list[str],
+        target_idx: int,
+    ) -> tuple[float, float, float]:
+        w, h = image.size
+        bw = max(96, min(260, int(round(best_search_box[2] - best_search_box[0]))))
+        bh = max(96, min(260, int(round(best_search_box[3] - best_search_box[1]))))
+        s1_cx, s1_cy = 0.5 * (s1_raw[0] + s1_raw[2]), 0.5 * (s1_raw[1] + s1_raw[3])
+        vs_cx = 0.5 * (best_search_box[0] + best_search_box[2])
+        vs_cy = 0.5 * (best_search_box[1] + best_search_box[3])
+        s1_matched_box = _centered_box(s1_cx, s1_cy, bw, bh, (w, h))
+        vs_matched_box = _centered_box(vs_cx, vs_cy, bw, bh, (w, h))
+
+        m_scores = self.scorer.score_views(
+            [image.crop(tuple(s1_matched_box)), image.crop(tuple(vs_matched_box))],
+            text_queries,
+        )
+        stage1_matched_sem = float(0.65 * m_scores[0, target_idx] + 0.35 * m_scores[0, 0])
+        search_matched_sem = float(0.65 * m_scores[1, target_idx] + 0.35 * m_scores[1, 0])
+        return stage1_matched_sem, search_matched_sem, search_matched_sem - stage1_matched_sem
+
+    def escalate_with_stage1(
+        self,
+        image: Image.Image,
+        inp: SelectorInput,
+        vwm: VisualWorkingMemory,
+    ) -> list[CropProposal]:
+        """Attach on-demand Stage-1 output to an already-searched low-confidence VWM and fuse crops.
+
+        Reuses the Phase-A Visual A* search tree without re-running SigLIP grid expansions,
+        matching vstar_vwm_fusion bit-for-bit on escalated samples.
+        """
+        t0 = time.perf_counter()
+        w, h = image.size
+        img_area = float(w * h)
+        use_decomp = bool(self.vcfg.get("use_phrase_decomposition", True))
+        stage1_failed = bool(((inp.extra or {}).get("stage1") or {}).get("parse_failed"))
+        raw_stage1_boxes = (
+            []
+            if stage1_failed
+            else [c["bbox"] for c in inp.candidates if c.get("bbox")]
+        )
+        raw_stage1_boxes = [b for b in raw_stage1_boxes if 0 < area(b) < 0.92 * img_area]
+        s1_raw = raw_stage1_boxes[0] if raw_stage1_boxes else None
+
+        if s1_raw is not None:
+            text_queries = [vwm.cues.full_expr]
+            if vwm.cues.target_phrase not in text_queries:
+                text_queries.append(vwm.cues.target_phrase)
+            target_idx = text_queries.index(vwm.cues.target_phrase)
+            s1_sem, vs_sem, margin = self._matched_scale_verify(
+                image, s1_raw, vwm.best_search_box, text_queries, target_idx
+            )
+            vwm.stage1_box = [int(round(c)) for c in s1_raw]
+            vwm.stage1_matched_sem = s1_sem
+            vwm.search_matched_sem = vs_sem
+            vwm.matched_sem_margin = margin
+            vwm.siglip_views += 2
+
+        if vwm.landmark_box is None and use_decomp and inp.reference_objects:
+            ref_box = inp.reference_objects[0].get("bbox")
+            if ref_box and area(ref_box) > 0:
+                vwm.landmark_box = [int(round(c)) for c in ref_box]
+
+        vwm.search_ms += 1000.0 * (time.perf_counter() - t0)
+        self.last_vwm = vwm
+        proposals = self._assemble_proposals(inp, vwm)
+        if sum(p.token_budget for p in proposals) > inp.budget_local:
+            raise ValueError("VStarLiteSelector exceeded its local token budget on cascade escalation")
+        return proposals
 
     def _size_adaptive_scale(self, box: list[int], image_size: tuple[int, int]) -> float:
         v = self.vcfg
@@ -1173,7 +1263,19 @@ class VStarLiteSelector(BaseRegionSelector):
                 CropProposal(context_box, b_ctx, tag=f"{self.name}_context"),
             ]
 
-        if vwm_mode == "fusion":
+        if vwm_mode == "selective":
+            # Search-First Selective V* (0+B): high-conf -> local crop; low-conf -> full image
+            if vwm.escalated:
+                return [CropProposal([0, 0, w, h], inp.budget_local, tag=f"{self.name}_global")]
+            chosen_box = context_box if has_rel else tight_box
+            return [CropProposal(chosen_box, inp.budget_local, tag=f"{self.name}_local")]
+
+        if vwm_mode == "cascade" and not vwm.escalated:
+            # High-confidence branch of Search-First Cascade: skip Stage 1, full budget to local crop
+            chosen_box = context_box if has_rel else tight_box
+            return [CropProposal(chosen_box, inp.budget_local, tag=f"{self.name}_local")]
+
+        if vwm_mode in ("fusion", "cascade"):
             # VWM Dual-Hypothesis Fusion: preserve BOTH Stage-1 Gist and unbiased V* Search
             # inside one compact high-res view so 4B Qwen3.5 resolves ambiguity directly.
             vstar_hyp = context_box if has_rel else tight_box

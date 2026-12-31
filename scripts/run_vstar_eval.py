@@ -1,7 +1,8 @@
 """Unified V* Guided Visual Search evaluation runner for CropREC.
 
 Runs matched same-session baselines (single_same, fixed_1.8) alongside V* variants:
-  - 64 + (B-64) Runner-compatible variants: vstar_gist_single, vstar_pure_search,
+  - Search-First dynamic routing: vstar_selective (0+B single-forward), vstar_cascade (0+B / on-demand 64+(B-64))
+  - 64 + (B-64) Runner-compatible variants: vstar_vwm_fusion, vstar_gist_single, vstar_pure_search,
     vstar_no_decomp, vstar_gist_vwm
   - 0 + B Pure V* variant: vstar_direct (zero Qwen Stage-1 tokens; full budget B to VWM)
 
@@ -56,10 +57,9 @@ from src.vlm.qwen_batch import BatchQwen, batch_projection
 DEFAULT_METHODS = (
     "single_same",
     "fixed_1.8",
-    "vstar_gist_single",
-    "vstar_pure_search",
-    "vstar_no_decomp",
-    "vstar_gist_vwm",
+    "vstar_selective",
+    "vstar_cascade",
+    "vstar_vwm_fusion",
     "vstar_direct",
 )
 
@@ -196,6 +196,9 @@ def _vwm_telemetry(vwm: Any, fallback_ms: float) -> dict[str, Any]:
             "kept_stage1": False,
             "jumped_from_stage1": False,
             "fusion_used": False,
+            "last_margin": None,
+            "search_confidence": None,
+            "escalated": False,
             "used_context_fallback": False,
             "early_stop_reason": "none",
             "cues": None,
@@ -223,6 +226,9 @@ def _vwm_telemetry(vwm: Any, fallback_ms: float) -> dict[str, Any]:
         "kept_stage1": vwm.kept_stage1,
         "jumped_from_stage1": vwm.jumped_from_stage1,
         "fusion_used": vwm.fusion_used,
+        "last_margin": vwm.last_margin,
+        "search_confidence": vwm.search_confidence,
+        "escalated": vwm.escalated,
         "used_context_fallback": vwm.used_context_fallback,
         "early_stop_reason": vwm.early_stop_reason,
         "cues": asdict(vwm.cues),
@@ -512,10 +518,19 @@ def _run_two_stage_single_view(
         else:
             assert model is not None
             if zero_stage1:
-                jobs = [
-                    (im.crop(tuple(props[0].bbox)), local_budget, prompt(r["expression"], "fine"), True)
-                    for r, im, props in zip(batch, images, proposals_list, strict=True)
-                ]
+                jobs = []
+                for r, im, props in zip(batch, images, proposals_list, strict=True):
+                    frame = [0, 0, r["width"], r["height"]]
+                    is_full = props[0].bbox == frame
+                    view_img = im if is_full else im.crop(tuple(props[0].bbox))
+                    jobs.append(
+                        (
+                            view_img,
+                            local_budget,
+                            prompt(r["expression"], "single" if is_full else "fine"),
+                            not is_full,
+                        )
+                    )
                 raw_outs = model.call_batch(jobs)
                 outputs = []
                 for props, out in zip(proposals_list, raw_outs, strict=True):
@@ -705,6 +720,247 @@ def _run_two_stage_multi_view(
             print(f"[{method} b={budget}] {len(saved)}/{len(rows)} ({time.perf_counter() - t0:.1f}s)", flush=True)
 
 
+def _run_cascade(
+    method: str,
+    selector: Any,
+    method_spec: dict[str, Any],
+    rows: list[dict[str, Any]],
+    stages_preloaded: dict[str, dict[str, Any]] | None,
+    stage1_cache_path: Path,
+    staging_s1: Path | None,
+    manifest_hash: str,
+    hash_cache: dict[str, str],
+    seen: dict[str, set[str]],
+    cfg: dict[str, Any],
+    model: BatchQwen | None,
+    dest: Path,
+    staging_dest: Path | None,
+    budget: int,
+    batch_size: int,
+    coverage_only: bool = False,
+) -> None:
+    """Run Search-First Cascade V*: zero-Stage-1 for high-conf samples, on-demand Stage-1 + fusion for low-conf."""
+    drive_path = dest / f"{method}.jsonl"
+    _guard_file_spec(dest / f"{method}.spec.json", drive_path, method_spec)
+    writer = _StagedWriter(drive_path, (staging_dest / f"{method}.jsonl") if staging_dest else None)
+    saved = writer.load_saved()
+    pending = [r for r in rows if r["sample_id"] not in saved]
+    if not pending:
+        print(f"[{method} b={budget}] Already complete ({len(saved)}/{len(rows)})", flush=True)
+        return
+
+    bg = int(cfg["budget"]["stage1_global_budget"])
+    local_budget_esc = budget - bg
+    if local_budget_esc <= 0:
+        raise ValueError(f"Non-positive escalated local budget for {method} at budget={budget} (bg={bg})")
+
+    # Phase A: Search-First zero-token SigLIP search on all pending samples
+    t_search = time.perf_counter()
+    fast_items: list[tuple[dict[str, Any], list[Any], Any]] = []
+    escalated_items: list[tuple[dict[str, Any], Any]] = []
+    for r in pending:
+        im = load_rgb(r)
+        frame = [0, 0, r["width"], r["height"]]
+        inp_search = SelectorInput(
+            r["sample_id"],
+            (r["width"], r["height"]),
+            r["expression"],
+            [{"bbox": frame}],
+            [],
+            budget,
+            {"has_relation": r["meta"]["has_relation"], "image_path": r["image_path"], "image": im},
+        )
+        props = selector.select(inp_search)
+        vwm = selector.last_vwm
+        assert vwm is not None
+        if vwm.escalated:
+            escalated_items.append((r, vwm))
+        else:
+            if len(props) != 1 or sum(p.token_budget for p in props) > budget:
+                raise ValueError(f"Invalid fast-branch proposals from {method}: {props}")
+            fast_items.append((r, props, vwm))
+
+    esc_pct = 100.0 * len(escalated_items) / max(1, len(pending))
+    print(
+        f"[{method} b={budget}] Phase-A search done in {time.perf_counter() - t_search:.1f}s: "
+        f"{len(fast_items)} local (0+{budget}), {len(escalated_items)} escalated ({bg}+{local_budget_esc}, {esc_pct:.1f}%)",
+        flush=True,
+    )
+
+    # Phase B: High-confidence branch (0 + budget single Qwen forward)
+    for chunk in chunks(fast_items, batch_size):
+        t_batch = time.perf_counter()
+        if coverage_only:
+            outputs = [None] * len(chunk)
+        else:
+            assert model is not None
+            images = [load_rgb(r) for r, _, _ in chunk]
+            jobs = [
+                (im.crop(tuple(props[0].bbox)), budget, prompt(r["expression"], "fine"), True)
+                for (r, props, _), im in zip(chunk, images, strict=True)
+            ]
+            raw_outs = model.call_batch(jobs)
+            outputs = []
+            for (_, props, _), out in zip(chunk, raw_outs, strict=True):
+                pred, _ = parse(out["raw_text"], props[0].bbox)
+                out["prediction"] = pred[0]["bbox"] if pred else None
+                outputs.append(out)
+
+        for (r, props, vwm), out in zip(chunk, outputs, strict=True):
+            crops_dict = [asdict(p) for p in props]
+            primary_cov = _primary_coverage(crops_dict, r["gt_bbox"])
+            area_stats = _crop_area_stats(crops_dict, r["width"], r["height"])
+            if coverage_only:
+                pred_box, pred_iou, s2_tokens, s2_ms, parse_failed = None, 0.0, 0, 0.0, False
+                s2_raw, s2_sizes, s2_toks_per_img = None, None, None
+            else:
+                assert out is not None
+                pred_box = out["prediction"]
+                pred_iou = score(pred_box, r["gt_bbox"])
+                s2_tokens = int(out["total_visual_tokens"])
+                s2_ms = float(out["latency_ms"])
+                s2_raw = out["raw_text"]
+                s2_sizes = out["resized_sizes"]
+                s2_toks_per_img = out["visual_tokens_per_image"]
+                parse_failed = pred_box is None
+                if s2_tokens > budget:
+                    raise ValueError(f"Budget exceeded for {method} fast branch: {s2_tokens} > {budget}")
+            h = hash_cache[r["sample_id"]]
+            rec = {
+                "sample_id": r["sample_id"],
+                "image_path": r["image_path"],
+                "method": method,
+                "budget": budget,
+                "slice": r["meta"]["slice"],
+                "has_relation": r["meta"]["has_relation"],
+                "image_hash": h,
+                "seen_train": h in seen["train"],
+                "seen_val": h in seen["val"],
+                "gt_bbox": r["gt_bbox"],
+                "stage1_top1_box": None,
+                "stage1_top1_iou": None,
+                "crops": crops_dict,
+                **area_stats,
+                "crop_target_coverage": primary_cov,
+                "any_crop_coverage": primary_cov,
+                "prediction": pred_box,
+                "iou": pred_iou,
+                "parse_failed": parse_failed,
+                "visual_tokens_stage1": 0,
+                "visual_tokens_stage2": s2_tokens,
+                "visual_tokens_total": s2_tokens,
+                "stage2_raw_text": s2_raw,
+                "stage2_resized_sizes": s2_sizes,
+                "stage2_visual_tokens_per_image": s2_toks_per_img,
+                "latency_ms": s2_ms,
+                "latency_mode": "coverage_only" if coverage_only else "batched_amortized",
+                **_vwm_telemetry(vwm, 0.0),
+            }
+            writer.append_row(rec)
+            saved[r["sample_id"]] = rec
+        writer.sync_to_drive()
+        print(
+            f"[{method} b={budget}] fast {len(saved)}/{len(rows)} ({time.perf_counter() - t_batch:.1f}s/batch)",
+            flush=True,
+        )
+
+    # Phase C: Low-confidence escalated branch (on-demand Stage-1 + VWM fusion)
+    if escalated_items:
+        esc_rows = [r for r, _ in escalated_items]
+        if stages_preloaded is not None and all(r["sample_id"] in stages_preloaded for r in esc_rows):
+            stages_esc = stages_preloaded
+        else:
+            stages_esc = _load_or_run_stage1(
+                esc_rows, cfg, manifest_hash, model, stage1_cache_path, staging_s1, batch_size, coverage_only
+            )
+
+        for chunk in chunks(escalated_items, batch_size):
+            t_batch = time.perf_counter()
+            chunk_rows = [r for r, _ in chunk]
+            props_list = []
+            s1_list = []
+            for r, vwm in chunk:
+                im = load_rgb(r)
+                s1 = stages_esc[r["sample_id"]]
+                inp_s1 = coarse_input(r, s1, local_budget_esc)
+                inp_s1.extra["image"] = im
+                props = selector.escalate_with_stage1(im, inp_s1, vwm)
+                if len(props) != 1 or sum(p.token_budget for p in props) > local_budget_esc:
+                    raise ValueError(f"Invalid escalated proposals from {method}: {props}")
+                props_list.append(props)
+                s1_list.append(s1)
+
+            if coverage_only:
+                outputs = [None] * len(chunk)
+            else:
+                assert model is not None
+                boxes_nested = [[props[0].bbox] for props in props_list]
+                nested = fine_outputs(chunk_rows, boxes_nested, cfg, model, budget, batch_size)
+                outputs = [x[0] for x in nested]
+
+            for (r, vwm), s1, props, out in zip(chunk, s1_list, props_list, outputs, strict=True):
+                crops_dict = [asdict(p) for p in props]
+                primary_cov = _primary_coverage(crops_dict, r["gt_bbox"])
+                area_stats = _crop_area_stats(crops_dict, r["width"], r["height"])
+                s1_tokens = int(s1["total_visual_tokens"])
+                s1_iou = score(s1["candidates"][0]["bbox"], r["gt_bbox"]) if s1.get("candidates") else None
+                if coverage_only:
+                    pred_box, pred_iou, s2_tokens, s2_ms, parse_failed = None, 0.0, 0, 0.0, False
+                    s2_raw, s2_sizes, s2_toks_per_img = None, None, None
+                else:
+                    assert out is not None
+                    pred_box = out["prediction"]
+                    pred_iou = score(pred_box, r["gt_bbox"])
+                    s2_tokens = int(out["total_visual_tokens"])
+                    s2_ms = float(out["latency_ms"])
+                    s2_raw = out["raw_text"]
+                    s2_sizes = out["resized_sizes"]
+                    s2_toks_per_img = out["visual_tokens_per_image"]
+                    parse_failed = pred_box is None or bool(s1.get("parse_failed"))
+                    if s1_tokens + s2_tokens > budget:
+                        raise ValueError(
+                            f"Budget exceeded for {method} escalated branch: {s1_tokens + s2_tokens} > {budget}"
+                        )
+                h = hash_cache[r["sample_id"]]
+                rec = {
+                    "sample_id": r["sample_id"],
+                    "image_path": r["image_path"],
+                    "method": method,
+                    "budget": budget,
+                    "slice": r["meta"]["slice"],
+                    "has_relation": r["meta"]["has_relation"],
+                    "image_hash": h,
+                    "seen_train": h in seen["train"],
+                    "seen_val": h in seen["val"],
+                    "gt_bbox": r["gt_bbox"],
+                    "stage1_top1_box": s1["candidates"][0]["bbox"] if s1.get("candidates") else None,
+                    "stage1_top1_iou": s1_iou,
+                    "crops": crops_dict,
+                    **area_stats,
+                    "crop_target_coverage": primary_cov,
+                    "any_crop_coverage": primary_cov,
+                    "prediction": pred_box,
+                    "iou": pred_iou,
+                    "parse_failed": parse_failed,
+                    "visual_tokens_stage1": s1_tokens,
+                    "visual_tokens_stage2": s2_tokens,
+                    "visual_tokens_total": s1_tokens + s2_tokens,
+                    "stage2_raw_text": s2_raw,
+                    "stage2_resized_sizes": s2_sizes,
+                    "stage2_visual_tokens_per_image": s2_toks_per_img,
+                    "latency_ms": s2_ms + float(s1["latency_ms"]),
+                    "latency_mode": "coverage_only" if coverage_only else "batched_amortized",
+                    **_vwm_telemetry(vwm, 0.0),
+                }
+                writer.append_row(rec)
+                saved[r["sample_id"]] = rec
+            writer.sync_to_drive()
+            print(
+                f"[{method} b={budget}] escalated {len(saved)}/{len(rows)} ({time.perf_counter() - t_batch:.1f}s/batch)",
+                flush=True,
+            )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/phase1_v2_calibrated.yaml")
@@ -768,7 +1024,7 @@ def main() -> None:
         if not method_name.startswith("vstar_"):
             return False
         v_over = (vstar_yaml.get("variants") or {}).get(method_name, {})
-        if v_over.get("zero_stage1"):
+        if v_over.get("zero_stage1") or v_over.get("cascade_stage1"):
             return False
         # Fusion mode always needs Stage 1 (even though stage1_prior_weight == 0.0 during tree search!)
         if v_over.get("vwm_mode") == "fusion":
@@ -778,6 +1034,14 @@ def main() -> None:
         if args.coverage_only and prior_w <= 0.0:
             return False
         return True
+
+    def _method_binds_stage1(method_name: str) -> bool:
+        if _method_needs_stage1(method_name):
+            return True
+        if method_name.startswith("vstar_"):
+            v_over = (vstar_yaml.get("variants") or {}).get(method_name, {})
+            return bool(v_over.get("cascade_stage1"))
+        return False
 
     needs_stage1 = any(_method_needs_stage1(m) for m in args.methods)
     bg = int(cfg["budget"]["stage1_global_budget"])
@@ -862,13 +1126,19 @@ def main() -> None:
                     "budget": budget,
                     "batch_size": args.batch_size,
                     "manifest_hash": manifest_hash,
-                    "stage1_tag": args.stage1_tag if _method_needs_stage1(method) else "",
+                    "stage1_tag": args.stage1_tag if _method_binds_stage1(method) else "",
                     "coverage_only": args.coverage_only,
                     "code_hash": vstar_code_hash,
                     "variant_cfg": merged_vcfg,
                     "scorer": scorer.metadata() if scorer else None,
                 }
-                if variant_cfg.get("vwm_mode") == "vwm":
+                if variant_cfg.get("cascade_stage1") or variant_cfg.get("vwm_mode") == "cascade":
+                    _run_cascade(
+                        method, sel, mspec, rows, stages, stage1_cache_path, staging_s1, manifest_hash,
+                        hash_cache, seen, cfg, model, dest, staging_dest, budget, args.batch_size,
+                        coverage_only=args.coverage_only,
+                    )
+                elif variant_cfg.get("vwm_mode") == "vwm":
                     assert stages is not None
                     _run_two_stage_multi_view(
                         method, sel, mspec, rows, stages, hash_cache, seen, cfg, model, dest, staging_dest,

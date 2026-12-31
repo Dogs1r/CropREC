@@ -53,12 +53,30 @@ vstar:
   max_context_area_ratio: 0.58  # strict area ceiling for target+landmark context crops
   fusion_max_area_ratio: 0.55   # max image area for VWM dual-hypothesis union (H_gist U H_vstar)
   fusion_override_margin: 0.08  # conservative matched-scale margin when opposite-corner hypotheses exceed fusion cap
+  confidence_threshold: 0.24    # Search-First gate tau on sem_score + last_margin (locked on val_250 5-fold CV)
   vwm_max_context_area_ratio: 0.65 # strict area ceiling for secondary view in dual-view VWM mode
   vwm_context_min_scale: 1.65   # ensures vwm secondary context view is strictly wider than tight view
   vwm_target_budget_ratio: 0.65 # local token split ratio for tight target view in "vwm" mode
 
 # Pre-defined ablation presets for systematic val_250 tuning & eval_500 reporting
 variants:
+  vstar_selective:
+    description: "Search-First Selective V* (0+B): zero-token SigLIP search -> full B on local crop if conf >= 0.24, else full B on full image"
+    stage1_prior_weight: 0.0
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "selective"
+    confidence_threshold: 0.24
+    zero_stage1: true
+  vstar_cascade:
+    description: "Search-First Cascade V* (0+B / 64+(B-64)): high-conf -> 0+B local crop; low-conf -> on-demand Stage-1 + VWM fusion (0% full-image fallback)"
+    stage1_prior_weight: 0.0
+    use_phrase_decomposition: true
+    use_relation_cropping: true
+    vwm_mode: "cascade"
+    confidence_threshold: 0.24
+    fusion_max_area_ratio: 0.55
+    cascade_stage1: true
   vstar_vwm_fusion:
     description: "VWM Dual-Hypothesis Fusion (64+128): unbiased V* tree search + H_gist U H_vstar fusion for 4B Qwen resolution"
     stage1_prior_weight: 0.0

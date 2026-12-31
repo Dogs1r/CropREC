@@ -697,3 +697,15 @@ def test_cascade_on_demand_stage1_and_budget_accounting(tmp_path):
     assert rep["groups"]["all"]["scores"]["vstar_selective"]["escalate_rate"] == pytest.approx(0.5)
     assert rep["groups"]["all"]["scores"]["vstar_cascade"]["escalate_rate"] == pytest.approx(0.5)
     assert (dest_192 / "figures" / "vstar_latency_b192.png").exists()
+
+    # Stage-1 cache generated at batch_size=64 can be reused read-only at batch_size=32,
+    # while attempting to append missing rows at a different batch_size still raises with diff details.
+    from scripts.run_vstar_eval import _load_or_run_stage1
+
+    cache_bs = tmp_path / "cache_bs" / "stage1.jsonl"
+    m_bs = FakeBatchModel()
+    _load_or_run_stage1([rows[0]], cfg, "mhash_bs", m_bs, cache_bs, None, batch_size=64, coverage_only=False)
+    reused = _load_or_run_stage1([rows[0]], cfg, "mhash_bs", None, cache_bs, None, batch_size=32, coverage_only=False)
+    assert "hi_1" in reused and m_bs.stage1_calls == 1
+    with pytest.raises(ValueError, match="batch_size: existing=64 vs current=32"):
+        _load_or_run_stage1(rows, cfg, "mhash_bs", m_bs, cache_bs, None, batch_size=32, coverage_only=False)

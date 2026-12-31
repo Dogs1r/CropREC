@@ -100,9 +100,13 @@ def _guard_file_spec(spec_path: Path, data_path: Path, spec: dict[str, Any]) -> 
     if spec_path.exists():
         existing = json.loads(spec_path.read_text())
         if existing != spec:
+            diff_keys = sorted(k for k in set(existing) | set(spec) if existing.get(k) != spec.get(k))
+            details = "; ".join(
+                f"{k}: existing={existing.get(k)!r} vs current={spec.get(k)!r}" for k in diff_keys
+            )
             raise ValueError(
-                f"Provenance mismatch in {spec_path}. Use a new --exp-tag (or --stage1-tag) "
-                "or clean stale predictions before re-running."
+                f"Provenance mismatch in {spec_path} ({details}). "
+                "Use a new --exp-tag (or --stage1-tag) or clean stale predictions before re-running."
             )
     elif data_path.exists() and data_path.stat().st_size > 0:
         raise ValueError(f"Missing provenance {spec_path} for existing {data_path}.")
@@ -354,11 +358,26 @@ def _load_or_run_stage1(
         "stage1_code_hash": stage1_code_hash,
         "patch_projection": "stock" if os.getenv("CROPREC_STOCK_CONV") == "1" else "linear",
     }
-    _guard_file_spec(cache_path.with_suffix(".spec.json"), cache_path, stage1_spec)
+    spec_path = cache_path.with_suffix(".spec.json")
+    readonly_bs_mismatch = False
+    cached_bs = batch_size
+    if spec_path.exists():
+        existing = json.loads(spec_path.read_text())
+        core_keys = ("invariants", "manifest_hash", "stage1_code_hash", "patch_projection")
+        if all(existing.get(k) == stage1_spec.get(k) for k in core_keys) and existing.get("batch_size") != batch_size:
+            readonly_bs_mismatch = True
+            cached_bs = existing.get("batch_size")
+        else:
+            _guard_file_spec(spec_path, cache_path, stage1_spec)
+    else:
+        _guard_file_spec(spec_path, cache_path, stage1_spec)
+
     writer = _StagedWriter(cache_path, staging_cache_path)
     stages = writer.load_saved()
     missing = [r for r in rows if r["sample_id"] not in stages]
     if missing:
+        if readonly_bs_mismatch:
+            _guard_file_spec(spec_path, cache_path, stage1_spec)
         if coverage_only:
             raise ValueError(
                 f"--coverage-only requires existing Stage-1 cache at {cache_path} "
@@ -378,7 +397,8 @@ def _load_or_run_stage1(
                 flush=True,
             )
     else:
-        print(f"[stage1] Reusing {len(stages)} cached Stage-1 records from {cache_path}", flush=True)
+        bs_note = f" (cached at batch_size={cached_bs}, current batch_size={batch_size})" if readonly_bs_mismatch else ""
+        print(f"[stage1] Reusing {len(stages)} cached Stage-1 records from {cache_path}{bs_note}", flush=True)
     return stages
 
 
